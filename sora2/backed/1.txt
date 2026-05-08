@@ -1,0 +1,205 @@
+# -*- coding: utf-8 -*-
+import os
+import json
+import time
+import base64
+import mimetypes
+import requests
+
+# ============================================================
+# 视频异步统一入口配置
+# ============================================================
+BASE_URL = "https://mingyu.it.com"
+CREATE_API_URL = f"{BASE_URL}/v1/video/create"
+QUERY_API_URL = f"{BASE_URL}/v1/video/query"
+
+# 固定的任务配置
+FIXED_MODEL = "sora2"
+FIXED_SIZE = "9x16"
+FIXED_ASPECT_RATIO = "9:16"
+FIXED_DURATION = 12
+
+# 下载文件默认名称
+DEFAULT_OUTPUT = "output_video.mp4"
+
+def safe_input(text, default=None):
+    if default is None:
+        return input(text).strip()
+    value = input(f"{text}（默认：{default}）: ").strip()
+    return value if value else str(default)
+
+def file_to_data_uri(file_path):
+    """本地图片转 data:image/...;base64,..."""
+    mime_type, _ = mimetypes.guess_type(file_path)
+    if not mime_type:
+        mime_type = "image/png"
+    with open(file_path, "rb") as f:
+        b64 = base64.b64encode(f.read()).decode("utf-8")
+    return f"data:{mime_type};base64,{b64}"
+
+def prepare_image_input(image_text):
+    """处理图片输入支持：留空、单张路径/URL/base64、多张逗号分隔"""
+    if not image_text:
+        return None, None
+
+    image_text = image_text.strip().strip('"').strip("'")
+    if not image_text:
+        return None, None
+
+    parts = [x.strip().strip('"').strip("'") for x in image_text.split(",") if x.strip()]
+    if not parts:
+        return None, None
+
+    images = []
+    for item in parts:
+        if item.startswith("http://") or item.startswith("https://"):
+            images.append(item)
+        elif item.startswith("data:image/"):
+            images.append(item)
+        elif os.path.isfile(item):
+            print(f"检测到本地图片，正在转 base64：{item}")
+            images.append(file_to_data_uri(item))
+        else:
+            if len(item) > 100:
+                images.append(f"data:image/png;base64,{item}")
+            else:
+                print(f"警告：图片输入无法识别，已跳过：{item}")
+
+    if len(images) == 0:
+        return None, None
+    if len(images) == 1:
+        return images[0], None
+    return None, images
+
+def print_json(data):
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+def create_video_task(api_key, prompt, image=None, images=None):
+    """提交视频生成任务"""
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    
+    # 按照新接口要求组织 payload
+    payload = {
+        "model": FIXED_MODEL,
+        "prompt": prompt,
+        "duration": FIXED_DURATION,
+        "aspect_ratio": FIXED_ASPECT_RATIO,
+        "size": FIXED_SIZE,
+        "enhance_prompt": True
+    }
+
+    if image:
+        payload["image"] = image
+    if images:
+        payload["images"] = images
+
+    print("\n[1/3] 正在提交任务...")
+    
+    try:
+        response = requests.post(CREATE_API_URL, headers=headers, json=payload, timeout=60)
+        response.raise_for_status()
+        data = response.json()
+        return data.get("id")
+    except Exception as e:
+        print(f"提交任务失败：{e}")
+        try:
+            print_json(response.json())
+        except:
+            pass
+        return None
+
+def poll_video_task(api_key, task_id):
+    """轮询查询任务状态"""
+    headers = {
+        "Authorization": f"Bearer {api_key}"
+    }
+    
+    print(f"\n[2/3] 任务提交成功 (ID: {task_id})。正在等待视频生成，请稍候...")
+    
+    while True:
+        try:
+            response = requests.get(QUERY_API_URL, headers=headers, params={"id": task_id}, timeout=30)
+            response.raise_for_status()
+            data = response.json()
+            
+            status = data.get("status", "unknown")
+            
+            if status == "completed":
+                video_url = data.get("video_url")
+                if not video_url and data.get("detail"):
+                    video_url = data["detail"].get("result_url")
+                
+                print("\n✅ 视频生成成功！")
+                print(f"视频链接：{video_url}")
+                return video_url
+                
+            elif status == "failed":
+                print("\n❌ 视频生成失败！")
+                print_json(data)
+                return None
+            
+            # 状态为 pending 或 processing 时，继续等待
+            print(f"当前状态：{status}... (10秒后再次查询)")
+            time.sleep(10)
+            
+        except Exception as e:
+            print(f"查询任务状态异常：{e}")
+            time.sleep(10) # 发生网络错误时，稍微等一下继续重试
+
+def download_video(video_url, save_path):
+    print(f"\n[3/3] 正在下载视频到本地：{save_path}")
+    try:
+        with requests.get(video_url, stream=True, timeout=600) as response:
+            response.raise_for_status()
+            with open(save_path, "wb") as f:
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        f.write(chunk)
+        print(f"\n🎉 下载完成：{os.path.abspath(save_path)}")
+    except Exception as e:
+        print(f"\n视频下载失败：{e}")
+        print("您可以手动复制上面的视频地址到浏览器中进行下载。")
+
+def main():
+    print("=" * 70)
+    print("Sora2 视频生成工具 (异步轮询版)")
+    print("=" * 70)
+    print(f"模型配置已固定: {FIXED_MODEL} | {FIXED_DURATION}s | {FIXED_SIZE}")
+    print("=" * 70)
+
+    api_key = safe_input("\n请输入 API Key：")
+    if not api_key:
+        print("API Key 不能为空")
+        return
+
+    prompt = safe_input("请输入视频提示词 prompt：")
+    if not prompt:
+        print("prompt 不能为空")
+        return
+
+    image_text = safe_input("请输入参考图，可留空（支持本地路径 / URL / base64，多张图用英文逗号分隔）", "")
+    image, images = prepare_image_input(image_text)
+
+    # 1. 创建任务
+    task_id = create_video_task(api_key, prompt, image, images)
+    if not task_id:
+        return
+
+    # 2. 轮询获取结果
+    video_url = poll_video_task(api_key, task_id)
+    if not video_url:
+        return
+
+    # 3. 下载文件
+    save_name = safe_input("\n请输入保存文件名", DEFAULT_OUTPUT)
+    save_name = save_name.strip().strip('"').strip("'")
+    if not save_name.lower().endswith(".mp4"):
+        save_name += ".mp4"
+
+    download_video(video_url, save_name)
+
+if __name__ == "__main__":
+    main()
